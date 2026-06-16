@@ -142,7 +142,7 @@ Each SCG axis (X, Y, Z) is processed independently through a shared-weight `SCNN
 
 ## TimeGAN Augmentation
 
-The Conditional TimeGAN (`DL_Training/timegan.py`) generates synthetic 3‑channel SCG segments conditioned on class labels. Architecture:
+The Conditional TimeGAN (`DL_Training/timegan.py`) was implemented for synthetic 3‑channel SCG segment generation. Architecture:
 
 - **Embedder**: 2‑layer GRU → MLP (real → latent)
 - **Recovery**: 2‑layer GRU → MLP (latent → reconstruction)
@@ -150,6 +150,8 @@ The Conditional TimeGAN (`DL_Training/timegan.py`) generates synthetic 3‑chann
 - **Discriminator**: 2‑layer GRU → MLP (latent + class → real/fake)
 
 Loss combines reconstruction (MSE), unsupervised (BCE), and supervised (MSE next-step) terms.
+
+> **⚠️ Note:** TimeGAN did **not** perform well for SCG signals in practice. SCG morphology is relatively simple/low-complexity compared to the kinds of time-series data TimeGAN was originally designed for (e.g., stock prices, patient monitoring records), which caused the generator to struggle to learn meaningful representations. The code is retained for reference and experimentation, but alternative augmentation methods (e.g., noise injection, scaling, warping) may be more suitable for SCG data.
 
 ---
 
