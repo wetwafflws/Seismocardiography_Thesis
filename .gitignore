@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Virtual environment
+.venv/
+venv/
+env/
+
+# macOS
+.DS_Store
+*.swp
+*.swo
+
+# IDE
+.idea/
+.vscode/
+*.sublime-*
+
+# Model weights (too large for git — download or train your own)
+Weights/
+binary_focalloss.pt
+
+# Data files (not tracked in repo — generated/collected separately)
+Data/
+SUBJECT_Data/
+Subject_Data_Segmented/
+Saved_Peaks/
+timegan_colab_data/
+
+# Jupyter Notebook checkpoints
+.ipynb_checkpoints/
+
+# PyQt5 UI cache
+*.pyc
