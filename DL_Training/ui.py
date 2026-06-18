@@ -18,6 +18,7 @@ from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QLineEdit, QPushButton, QTextEdit, QFileDialog,
     QComboBox, QTabWidget, QScrollArea, QSizePolicy, QCheckBox,
+    QDialog, QGroupBox, QMessageBox, QDialogButtonBox,
 )
 from PyQt5.QtCore import Qt, QRectF
 import pyqtgraph as pg
@@ -25,6 +26,8 @@ import pyqtgraph as pg
 from .model import SCNN_Module, LSTM_Module, SA_Module, HVDNet
 from .data_loader import HVDNetDataLoader
 from .training import TrainingWorker
+from .hyperparameter_tuning import HyperparameterTuningWorker, build_param_grid
+from .split_utils import patient_train_val_test_split
 from .utils import get_best_torch_device, move_tensor_to_device
 
 
@@ -140,9 +143,41 @@ class HVDMainWindow(QMainWindow):
         self.balance_classes_checkbox.setChecked(True)
         
         self.cv_strategy_dropdown = QComboBox()
-        self.cv_strategy_dropdown.addItems(["Standard K-Fold", "Patient-level K-Fold", "Leave-One-Subject-Out (LOSO)", "Train on All (No CV)"])
-        self.cv_strategy_dropdown.setCurrentText("Patient-level K-Fold")
+        self.cv_strategy_dropdown.addItems(["Standard K-Fold", "Patient-level (80:10:10)"])
+        self.cv_strategy_dropdown.setCurrentText("Patient-level (80:10:10)")
         self.cv_strategy_dropdown.setToolTip("Select the cross-validation strategy.")
+
+        # ── Hyperparameter Tuning Section ──
+        self.hp_group = QGroupBox("Hyperparameter Tuning")
+        hp_layout = QVBoxLayout(self.hp_group)
+
+        self.hp_configure_btn = QPushButton("Configure HP Params")
+        self.hp_configure_btn.setToolTip("Select which hyperparameters to tune and their ranges.")
+        self.hp_configure_btn.clicked.connect(self._show_hp_config_dialog)
+
+        hp_row1 = QHBoxLayout()
+        self.hp_start_btn = QPushButton("Start HP Tuning (Grid)")
+        self.hp_start_btn.setToolTip("Run grid search over the configured hyperparameters.")
+        self.hp_start_btn.clicked.connect(self.step_start_hp_tuning)
+        self.hp_epochs_input = QLineEdit("30")
+        self.hp_epochs_input.setMaximumWidth(60)
+        self.hp_epochs_input.setToolTip("Epochs per trial (fewer = faster but less accurate)")
+        hp_row1.addWidget(self.hp_start_btn)
+        hp_row1.addWidget(QLabel("epochs:"))
+        hp_row1.addWidget(self.hp_epochs_input)
+        hp_row1.addStretch()
+
+        self.hp_auto_run_checkbox = QCheckBox("Auto-run HP tuning after training")
+        self.hp_auto_run_checkbox.setToolTip("After Step 9 completes, automatically start HP tuning with warm-start from the trained model.")
+
+        hp_layout.addWidget(self.hp_configure_btn)
+        hp_layout.addLayout(hp_row1)
+        hp_layout.addWidget(self.hp_auto_run_checkbox)
+
+        # Internal state
+        self._hp_param_grid = None          # list of config dicts from the dialog
+        self._best_hp_params = None         # best config dict, consumed by step_train_model
+        self._hp_tuning_worker = None
 
         self.augmentation_checkbox = QCheckBox("Enable Time-Series Augmentation")
         self.augmentation_checkbox.setToolTip("Adds random noise and scaling to SCG signals during training to prevent overfitting.")
@@ -152,38 +187,9 @@ class HVDMainWindow(QMainWindow):
         self.oversample_checkbox.setToolTip("Randomly duplicates segments from minority classes so that all classes have the same number of samples during training.")
         self.oversample_checkbox.setChecked(True)
 
-        self.timegan_checkbox = QCheckBox("TimeGAN Oversampling (Experimental)")
-        self.timegan_checkbox.setToolTip(
-            "Requires a pre-trained TimeGAN checkpoint (train on Google Colab). "
-            "Generates synthetic SCG segments for minority classes per fold. "
-            "Not supported for multi-label (Task III)."
-        )
-        self.timegan_checkbox.setChecked(False)
-
-        self.timegan_ckpt_path_input = QLineEdit("Weights/timegan_checkpoint.pt")
-        self.timegan_ckpt_path_input.setPlaceholderText("Path to timegan_checkpoint.pt (optional)")
-        self.timegan_ckpt_path_input.setToolTip(
-            "Full path to a pre-trained TimeGAN checkpoint file. "
-            "Train on Google Colab using timegan_colab.ipynb, then download "
-            "the .pt file and enter its path here."
-        )
-
-        self.colab_export_btn = QPushButton("Export for Colab")
-        self.colab_export_btn.setToolTip(
-            "Exports segments.npy and labels.npy for training on Google Colab."
-        )
-        self.colab_export_btn.clicked.connect(self.export_training_data_for_colab)
-
         self.dataset_selector = QComboBox()
         self.dataset_selector.addItems(["All", "Dataset 1 (Cleaned)", "Dataset 2 (Segmented)"])
         self.dataset_selector.setToolTip("Select which folder to use for training/testing.")
-        
-        self.finetune_checkbox = QCheckBox("Fine-tune (Freeze Feature Extractors)")
-        self.finetune_checkbox.setToolTip("Freezes sCNN and LSTM layers, training only the final classifier at a lower learning rate.")
-        
-        self.auto_transfer_checkbox = QCheckBox("Auto Transfer Learning (Cleaned -> Segmented)")
-        self.auto_transfer_checkbox.setToolTip("Automatically trains on Cleaned data first, then loads and fine-tunes on Segmented data in one sequential go.")
-        self.auto_transfer_phase = None
         
         self.pause_resume_btn = QPushButton("Pause Training")
         self.pause_resume_btn.clicked.connect(self.step_toggle_training_pause)
@@ -259,18 +265,14 @@ class HVDMainWindow(QMainWindow):
         input_layout.addWidget(self.small_training_mode)
         input_layout.addWidget(self.balance_classes_checkbox)
         input_layout.addWidget(self.cv_strategy_dropdown)
+        input_layout.addWidget(self.hp_group)
         input_layout.addWidget(self.augmentation_checkbox)
         input_layout.addWidget(self.oversample_checkbox)
-        input_layout.addWidget(self.timegan_checkbox)
-        input_layout.addWidget(self.timegan_ckpt_path_input)
-        input_layout.addWidget(self.colab_export_btn)
         dataset_row = QHBoxLayout()
         dataset_row.addWidget(QLabel("Dataset:"))
         dataset_row.addWidget(self.dataset_selector)
         input_layout.addLayout(dataset_row)
-        input_layout.addWidget(self.finetune_checkbox)
-        input_layout.addWidget(self.auto_transfer_checkbox)
-        
+
         input_layout.addWidget(self.step9_btn)
         input_layout.addWidget(self.pause_resume_btn)
         input_layout.addWidget(self.load_model_btn)
@@ -655,6 +657,11 @@ class HVDMainWindow(QMainWindow):
         self.cm_btn.setEnabled(self.hvdnet_model is not None and not is_training)
         self.class_attn_btn.setEnabled(self.hvdnet_model is not None and not is_training)
         self.save_model_btn.setEnabled(self.hvdnet_model is not None and not is_training)
+
+        # HP tuning controls
+        is_hp_running = (self._hp_tuning_worker is not None and self._hp_tuning_worker.isRunning())
+        self.hp_start_btn.setEnabled(not is_hp_running and not is_training)
+        self.hp_configure_btn.setEnabled(not is_hp_running)
 
     def step_toggle_training_pause(self):
         if self.training_worker is None or not self.training_worker.isRunning():
@@ -1208,13 +1215,7 @@ class HVDMainWindow(QMainWindow):
     def build_training_dataset(self, task_name, balance_classes=True, trim_edge_seconds=0):
         class_names = self.loader.get_task_class_names(task_name)
 
-        phase = getattr(self, 'auto_transfer_phase', None)
-        if phase == "pretrain":
-            selected_dataset = "Dataset 1 (Cleaned)"
-        elif phase == "finetune":
-            selected_dataset = "Dataset 2 (Segmented)"
-        else:
-            selected_dataset = self.dataset_selector.currentText()
+        selected_dataset = self.dataset_selector.currentText()
             
         all_patient_ids = self.loader.list_available_patients(source=selected_dataset)
         if not all_patient_ids:
@@ -1373,6 +1374,274 @@ class HVDMainWindow(QMainWindow):
             'class_names': class_names,
         }
 
+    # ================================================================
+    #  HP Tuning: dialog, launch, and completion handlers
+    # ================================================================
+
+    def _show_hp_config_dialog(self):
+        """Dialog to select which HPs to tune and their ranges."""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Configure Hyperparameters")
+        layout = QVBoxLayout(dialog)
+
+        # -- d (base filters) --
+        gb_d = QGroupBox("d (base filters)")
+        d_layout = QVBoxLayout(gb_d)
+        self._hp_cb_d32 = QCheckBox("32")
+        self._hp_cb_d64 = QCheckBox("64")
+        self._hp_cb_d32.setChecked(True)
+        self._hp_cb_d64.setChecked(True)
+        d_layout.addWidget(self._hp_cb_d32)
+        d_layout.addWidget(self._hp_cb_d64)
+        layout.addWidget(gb_d)
+
+        # -- batch_size --
+        gb_bs = QGroupBox("batch_size")
+        bs_layout = QVBoxLayout(gb_bs)
+        self._hp_cb_bs32 = QCheckBox("32")
+        self._hp_cb_bs64 = QCheckBox("64")
+        self._hp_cb_bs32.setChecked(True)
+        self._hp_cb_bs64.setChecked(True)
+        bs_layout.addWidget(self._hp_cb_bs32)
+        bs_layout.addWidget(self._hp_cb_bs64)
+        layout.addWidget(gb_bs)
+
+        # -- learning_rate --
+        gb_lr = QGroupBox("learning_rate")
+        lr_layout = QVBoxLayout(gb_lr)
+        self._hp_cb_lr1 = QCheckBox("1e-4")
+        self._hp_cb_lr2 = QCheckBox("3e-4")
+        self._hp_cb_lr1.setChecked(True)
+        self._hp_cb_lr2.setChecked(True)
+        lr_layout.addWidget(self._hp_cb_lr1)
+        lr_layout.addWidget(self._hp_cb_lr2)
+        layout.addWidget(gb_lr)
+
+        # -- weight_decay --
+        gb_wd = QGroupBox("weight_decay")
+        wd_layout = QVBoxLayout(gb_wd)
+        self._hp_cb_wd0 = QCheckBox("0")
+        self._hp_cb_wd1 = QCheckBox("0.001")
+        self._hp_cb_wd0.setChecked(True)
+        self._hp_cb_wd1.setChecked(True)
+        wd_layout.addWidget(self._hp_cb_wd0)
+        wd_layout.addWidget(self._hp_cb_wd1)
+        layout.addWidget(gb_wd)
+
+        # Info label showing grid size
+        self._hp_grid_info = QLabel("")
+        layout.addWidget(self._hp_grid_info)
+
+        def _update_grid_info():
+            d_vals = []
+            if self._hp_cb_d32.isChecked():
+                d_vals.append(32)
+            if self._hp_cb_d64.isChecked():
+                d_vals.append(64)
+            bs_vals = []
+            if self._hp_cb_bs32.isChecked():
+                bs_vals.append(32)
+            if self._hp_cb_bs64.isChecked():
+                bs_vals.append(64)
+            lr_vals = []
+            if self._hp_cb_lr1.isChecked():
+                lr_vals.append(1e-4)
+            if self._hp_cb_lr2.isChecked():
+                lr_vals.append(3e-4)
+            wd_vals = []
+            if self._hp_cb_wd0.isChecked():
+                wd_vals.append(0)
+            if self._hp_cb_wd1.isChecked():
+                wd_vals.append(0.001)
+
+            n_configs = len(d_vals) * len(bs_vals) * len(lr_vals) * len(wd_vals)
+            self._hp_grid_info.setText(
+                f"Grid size: {n_configs} config(s)  "
+                f"({len(d_vals)}×{len(bs_vals)}×{len(lr_vals)}×{len(wd_vals)})"
+            )
+
+        # Connect checkboxes to update info
+        for cb in (self._hp_cb_d32, self._hp_cb_d64,
+                   self._hp_cb_bs32, self._hp_cb_bs64,
+                   self._hp_cb_lr1, self._hp_cb_lr2,
+                   self._hp_cb_wd0, self._hp_cb_wd1):
+            cb.toggled.connect(_update_grid_info)
+        _update_grid_info()
+
+        # Buttons
+        btn_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btn_box.accepted.connect(dialog.accept)
+        btn_box.rejected.connect(dialog.reject)
+        layout.addWidget(btn_box)
+
+        if dialog.exec_() == QDialog.Accepted:
+            d_vals = []
+            if self._hp_cb_d32.isChecked():
+                d_vals.append(32)
+            if self._hp_cb_d64.isChecked():
+                d_vals.append(64)
+            bs_vals = []
+            if self._hp_cb_bs32.isChecked():
+                bs_vals.append(32)
+            if self._hp_cb_bs64.isChecked():
+                bs_vals.append(64)
+            lr_vals = []
+            if self._hp_cb_lr1.isChecked():
+                lr_vals.append(1e-4)
+            if self._hp_cb_lr2.isChecked():
+                lr_vals.append(3e-4)
+            wd_vals = []
+            if self._hp_cb_wd0.isChecked():
+                wd_vals.append(0)
+            if self._hp_cb_wd1.isChecked():
+                wd_vals.append(0.001)
+
+            param_ranges = {}
+            if d_vals:
+                param_ranges['d'] = d_vals
+            if bs_vals:
+                param_ranges['batch_size'] = bs_vals
+            if lr_vals:
+                param_ranges['learning_rate'] = lr_vals
+            if wd_vals:
+                param_ranges['weight_decay'] = wd_vals
+
+            self._hp_param_grid = build_param_grid(param_ranges)
+            n = len(self._hp_param_grid)
+            self.log(f"[HP] Params configured: {n} grid config(s) ({param_ranges})")
+        else:
+            self.log("[HP] Param configuration cancelled.")
+
+    def step_start_hp_tuning(self, pretrained_state_dict=None):
+        """Launch the HyperparameterTuningWorker in a background thread."""
+        # If called without args from the button click, pretrained_state_dict is None
+        is_warm_start = pretrained_state_dict is not None
+
+        if self._hp_param_grid is None or len(self._hp_param_grid) == 0:
+            self.log("[HP] No param grid configured. Click 'Configure HP Params' first.")
+            return
+
+        # Build the dataset if not already built
+        if self.last_built_dataset is None:
+            task_name = self.task_selector.currentText()
+            balance_classes = (
+                hasattr(self, 'balance_classes_checkbox')
+                and self.balance_classes_checkbox.isChecked()
+            )
+            try:
+                dataset_info = self.build_training_dataset(
+                    task_name, balance_classes=balance_classes
+                )
+                self.last_built_dataset = dataset_info
+            except Exception as e:
+                self.log(f"[ERROR] Cannot build dataset for HP tuning: {e}")
+                return
+        else:
+            dataset_info = self.last_built_dataset
+
+        # Compute the 80:10:10 split
+        patient_ids = dataset_info.get('patient_ids')
+        if patient_ids is None:
+            self.log("[ERROR] Patient IDs required for HP tuning split.")
+            return
+
+        try:
+            train_idx, val_idx, test_idx = patient_train_val_test_split(
+                patient_ids,
+                dataset_info['label_tensor'].cpu().numpy(),
+                train_size=0.8,
+                val_size=0.10,
+                test_size=0.10,
+                random_state=42,
+            )
+        except ValueError as e:
+            self.log(f"[ERROR] Cannot create 80:10:10 split: {e}")
+            return
+
+        task_name = self.task_selector.currentText()
+
+        # Determine epochs per trial
+        try:
+            hp_epochs = int(self.hp_epochs_input.text().strip())
+        except ValueError:
+            hp_epochs = 30
+
+        if is_warm_start:
+            self.log("[HP] Starting HP tuning with warm-start from trained model...")
+
+        self._hp_tuning_worker = HyperparameterTuningWorker(
+            x_tensor=dataset_info['x_tensor'],
+            y_tensor=dataset_info['y_tensor'],
+            z_tensor=dataset_info['z_tensor'],
+            label_tensor=dataset_info['label_tensor'],
+            train_indices=train_idx,
+            val_indices=val_idx,
+            test_indices=test_idx,
+            param_grid=self._hp_param_grid,
+            num_classes=len(dataset_info['class_names']),
+            multi_label=(task_name == "Task III"),
+            class_names=dataset_info.get('class_names'),
+            num_epochs=hp_epochs,
+            use_augmentation=self.augmentation_checkbox.isChecked(),
+            oversample_minority=self.oversample_checkbox.isChecked(),
+            pretrained_state_dict=pretrained_state_dict,
+        )
+        self._hp_tuning_worker.log_update.connect(self.log)
+        self._hp_tuning_worker.trial_update.connect(self._on_hp_trial_update)
+        self._hp_tuning_worker.finished_update.connect(self._on_hp_tuning_finished)
+        self._hp_tuning_worker.error_update.connect(self.log)
+        self._hp_tuning_worker.start()
+
+        self.hp_start_btn.setEnabled(False)
+        self.log("[HP] Tuning started in background thread...")
+
+    def _on_hp_trial_update(self, trial_idx, total_trials, config,
+                            val_loss, val_acc, elapsed_sec):
+        """Called after each HP trial completes."""
+        # Already logged by the worker; can be used for live UI updates if needed
+        pass
+
+    def _on_hp_tuning_finished(self, top_configs):
+        """Handle HP tuning completion."""
+        self.hp_start_btn.setEnabled(True)
+
+        if not top_configs:
+            self.log("[HP] No configs evaluated. Tuning aborted.")
+            return
+
+        best = top_configs[0]
+        self.log(
+            f"[HP] Best config: d={best['config'].get('d','?')}, "
+            f"bs={best['config'].get('batch_size','?')}, "
+            f"lr={best['config'].get('learning_rate','?'):.1e}, "
+            f"wd={best['config'].get('weight_decay','?')}  |  "
+            f"val_loss={best['val_loss']:.4f}, val_acc={best['val_acc']:.2f}%"
+        )
+
+        # Ask user if they want to apply best params to Step 9
+        reply = QMessageBox.question(
+            self,
+            "Apply Best Params",
+            f"Apply the best HP config to Step 9 training?\n\n"
+            f"  d={best['config'].get('d','?')}\n"
+            f"  batch_size={best['config'].get('batch_size','?')}\n"
+            f"  learning_rate={best['config'].get('learning_rate','?'):.1e}\n"
+            f"  weight_decay={best['config'].get('weight_decay','?')}\n\n"
+            f"Validation loss: {best['val_loss']:.4f}\n"
+            f"Validation accuracy: {best['val_acc']:.2f}%",
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if reply == QMessageBox.Yes:
+            self._best_hp_params = best['config']
+            self.log("[HP] Best params stored — they will be used on next Step 9.")
+        else:
+            self._best_hp_params = None
+            self.log("[HP] Best params discarded.")
+
+    # ================================================================
+    #  Step 9: Training
+    # ================================================================
+
     def step_train_model(self):
         self.log("\n--- Step 9: Training Loop ---")
         try:
@@ -1400,13 +1669,6 @@ class HVDMainWindow(QMainWindow):
 
             task_name = self.task_selector.currentText()
             self.current_training_task = task_name
-            
-            is_auto = hasattr(self, 'auto_transfer_checkbox') and self.auto_transfer_checkbox.isChecked()
-            if is_auto:
-                self.auto_transfer_phase = "pretrain"
-                self.log("[AUTO-TRANSFER] Phase 1: Launching pre-training on Dataset 1 (Cleaned)...")
-            else:
-                self.auto_transfer_phase = None
 
             balance_classes = (
                 hasattr(self, 'balance_classes_checkbox')
@@ -1420,15 +1682,8 @@ class HVDMainWindow(QMainWindow):
                 cv_mode = self.cv_strategy_dropdown.currentText()
 
             is_small_training = self.small_training_mode.currentIndex() == 1
-            if cv_mode == "Leave-One-Subject-Out (LOSO)":
-                num_epochs = 50 if is_small_training else 100
-                patient_ids_list = dataset_info.get('patient_ids')
-                n_splits = len(np.unique(patient_ids_list)) if patient_ids_list else -1
-            elif cv_mode == "Patient-level K-Fold":
+            if cv_mode == "Patient-level (80:10:10)":
                 num_epochs = 100
-                n_splits = 1
-            elif cv_mode == "Train on All (No CV)":
-                num_epochs = 50 if is_small_training else 100
                 n_splits = 1
             else:
                 num_epochs = 50 if is_small_training else 100
@@ -1450,7 +1705,48 @@ class HVDMainWindow(QMainWindow):
                 self.log(f" > Skipped by patient balancing: {dataset_info['skipped_by_balance']}")
             self.log(f" > Skipped patients with no segments: {dataset_info['skipped_no_segments']}")
             self.log(f" > Skipped errors: {dataset_info['skipped_errors']}")
-            is_finetuning = hasattr(self, 'finetune_checkbox') and self.finetune_checkbox.isChecked() if not is_auto else False
+            # ── Apply best HP params if available ──
+            hp_d = 32
+            hp_batch_size = 64
+            hp_lr = 0.0003
+            hp_wd = 0.01
+            if self._best_hp_params is not None:
+                hp_d = self._best_hp_params.get('d', 32)
+                hp_batch_size = self._best_hp_params.get('batch_size', 64)
+                hp_lr = self._best_hp_params.get('learning_rate', 0.0003)
+                hp_wd = self._best_hp_params.get('weight_decay', 0.01)
+                self.log(
+                    f"[INFO] Using best HP config: d={hp_d}, bs={hp_batch_size}, "
+                    f"lr={hp_lr:.1e}, wd={hp_wd}"
+                )
+                self._best_hp_params = None  # consume
+
+            # ── Compute 80:10:10 split for patient-level mode ──
+            use_precomputed_split = (cv_mode == "Patient-level (80:10:10)")
+            train_idx = val_idx = test_idx = None
+            if use_precomputed_split:
+                patient_ids_list = dataset_info.get('patient_ids')
+                if patient_ids_list is not None:
+                    try:
+                        train_idx, val_idx, test_idx = patient_train_val_test_split(
+                            patient_ids_list,
+                            dataset_info['label_tensor'].cpu().numpy(),
+                            train_size=0.8,
+                            val_size=0.10,
+                            test_size=0.10,
+                            random_state=42,
+                        )
+                        self.log(
+                            "[INFO] Patient-level 80:10:10 split: "
+                            f"train={len(train_idx)}, val={len(val_idx)}, test={len(test_idx)}"
+                        )
+                    except ValueError as e:
+                        self.log(f"[WARN] Could not create 80:10:10 split: {e}. Falling back to internal split logic.")
+                        use_precomputed_split = False
+                else:
+                    self.log("[WARN] No patient IDs available. Falling back to internal split logic.")
+                    use_precomputed_split = False
+
             pretrained_dict = None
             self.training_worker = TrainingWorker(
                 x_tensor=dataset_info['x_tensor'],
@@ -1458,11 +1754,11 @@ class HVDMainWindow(QMainWindow):
                 z_tensor=dataset_info['z_tensor'],
                 label_tensor=dataset_info['label_tensor'],
                 num_classes=len(dataset_info['class_names']),
-                d=32,
+                d=hp_d,
                 num_epochs=num_epochs,
-                batch_size=64,
-                learning_rate=0.0003,
-                weight_decay=0.01,
+                batch_size=hp_batch_size,
+                learning_rate=hp_lr,
+                weight_decay=hp_wd,
                 test_size=0.2,
                 n_splits=n_splits,
                 random_state=42,
@@ -1472,10 +1768,12 @@ class HVDMainWindow(QMainWindow):
                 use_augmentation=self.augmentation_checkbox.isChecked() if hasattr(self, 'augmentation_checkbox') else False,
                 oversample_minority=self.oversample_checkbox.isChecked() if hasattr(self, 'oversample_checkbox') else False,
                 class_names=dataset_info.get('class_names'),
-                fine_tune=is_finetuning,
+                fine_tune=False,
                 pretrained_state_dict=pretrained_dict,
-                use_timegan=self.timegan_checkbox.isChecked() if hasattr(self, 'timegan_checkbox') else False,
-                timegan_checkpoint_path=self.timegan_ckpt_path_input.text().strip() if hasattr(self, 'timegan_ckpt_path_input') else "",
+                skip_splitting=use_precomputed_split,
+                train_indices=train_idx,
+                val_indices=val_idx,
+                test_indices=test_idx,
             )
             self.training_worker.log_update.connect(self.log)
             self.training_worker.epoch_update.connect(self.on_training_epoch_update)
@@ -1486,12 +1784,10 @@ class HVDMainWindow(QMainWindow):
             self.is_training_paused = False
 
             self.log("[INFO] Training started in a background thread to keep the UI responsive.")
-            if cv_mode == "Patient-level K-Fold":
+            if cv_mode == "Patient-level (80:10:10)":
                 self.log(
-                    "[INFO] Split strategy: patient-level 80/20 stratified split, then a single stratified train/val split (no CV)."
+                    "[INFO] Split strategy: patient-level 80:10:10 stratified split."
                 )
-            elif cv_mode == "Leave-One-Subject-Out (LOSO)":
-                self.log("[INFO] Split strategy: Leave-One-Subject-Out (LOSO) on all available patients.")
             else:
                 self.log(f"[INFO] Split strategy: 80% train pool / 20% held-out test, then {n_splits}-fold stratified CV on train pool.")
             self.update_step_controls()
@@ -1534,15 +1830,6 @@ class HVDMainWindow(QMainWindow):
 
     def on_training_finished(self, summary):
         self.is_training_paused = False
-        
-        # If in auto-transfer mode and pre-training phase has completed
-        if getattr(self, 'auto_transfer_phase', None) == "pretrain":
-            self.log("[AUTO-TRANSFER] Phase 1 (Pre-training) completed on Dataset 1 (Cleaned).")
-            self.log(f" > Best pre-training fold: {summary['best_fold']} | Best Val Loss: {summary['best_val_loss']:.4f}")
-            self.log("[AUTO-TRANSFER] Phase 2: Launching fine-tuning on Dataset 2 (Segmented)...")
-            self.auto_transfer_phase = "finetune"
-            self.start_auto_transfer_finetune(summary['best_state_dict'])
-            return
 
         self.last_training_summary = summary
         self.last_test_tensors = summary.get('test_tensors')
@@ -1556,154 +1843,24 @@ class HVDMainWindow(QMainWindow):
         self.task_selector.setCurrentText(self.current_training_task)
         self.refresh_class_attention_class_selector()
 
-        if getattr(self, 'auto_transfer_phase', None) == "finetune":
-            self.log("[SUCCESS] Auto Transfer Learning completed successfully! Pre-trained on Dataset 1 and fine-tuned on Dataset 2.")
-        else:
-            self.log("[SUCCESS] Training complete.")
-            
-        self.auto_transfer_phase = None
+        self.log("[SUCCESS] Training complete.")
         self.log(f" > Best fold by validation loss: {summary['best_fold']}")
         self.log(f" > Best validation loss: {summary['best_val_loss']:.4f}")
         self.log(f" > Held-out test size: {summary['test_size']}")
         self.log(f" > Held-out test loss: {summary['test_loss']:.4f}")
         self.log(f" > Held-out test accuracy: {summary['test_acc']:.2f}%")
+
+        # ── Auto-run HP tuning if requested ──
+        if hasattr(self, 'hp_auto_run_checkbox') and self.hp_auto_run_checkbox.isChecked():
+            self.log("[INFO] Auto-run HP tuning after training (warm-start from trained model)...")
+            self.step_start_hp_tuning(pretrained_state_dict=summary['best_state_dict'])
+
         self.update_step_controls()
-
-    def start_auto_transfer_finetune(self, pretrained_state_dict):
-        try:
-            task_name = self.current_training_task
-            is_small_training = self.small_training_mode.currentIndex() == 1 if hasattr(self, 'small_training_mode') else False
-            cv_mode = self.cv_strategy_dropdown.currentText() if hasattr(self, 'cv_strategy_dropdown') else "Patient-level K-Fold"
-            
-            # 1. Build Dataset 2 (Segmented)
-            balance_classes = (
-                task_name in ("Task I", "Task I (MS+AR)", "Task I (AS+MR)", "Task II")
-                and hasattr(self, 'balance_classes_checkbox')
-                and self.balance_classes_checkbox.isChecked()
-            )
-            dataset_info = self.build_training_dataset(task_name, balance_classes=balance_classes)
-            self.last_built_dataset = dataset_info
-
-            # 2. Get training hyperparams
-            if cv_mode == "Leave-One-Subject-Out (LOSO)":
-                num_epochs = 50 if is_small_training else 100
-                patient_ids_list = dataset_info.get('patient_ids')
-                n_splits = len(np.unique(patient_ids_list)) if patient_ids_list else -1
-            elif cv_mode == "Patient-level K-Fold":
-                num_epochs = 100
-                n_splits = 1
-            elif cv_mode == "Train on All (No CV)":
-                num_epochs = 50 if is_small_training else 100
-                n_splits = 1
-            else:
-                num_epochs = 50 if is_small_training else 100
-                n_splits = 3 if is_small_training else 5
-
-            self.current_num_epochs = num_epochs
-            self.current_n_splits = n_splits
-
-            # 3. Create TrainingWorker with fine_tune=True and pass pretrained weights
-            self.training_worker = TrainingWorker(
-                x_tensor=dataset_info['x_tensor'],
-                y_tensor=dataset_info['y_tensor'],
-                z_tensor=dataset_info['z_tensor'],
-                label_tensor=dataset_info['label_tensor'],
-                num_classes=len(dataset_info['class_names']),
-                d=32,
-                num_epochs=num_epochs,
-                batch_size=64,
-                learning_rate=0.0003,
-                weight_decay=0.01,
-                test_size=0.2,
-                n_splits=n_splits,
-                random_state=42,
-                multi_label=(task_name == "Task III"),
-                patient_ids=dataset_info.get('patient_ids'),
-                cv_mode=cv_mode,
-                use_augmentation=self.augmentation_checkbox.isChecked() if hasattr(self, 'augmentation_checkbox') else False,
-                oversample_minority=self.oversample_checkbox.isChecked() if hasattr(self, 'oversample_checkbox') else False,
-                class_names=dataset_info.get('class_names'),
-                fine_tune=True,
-                pretrained_state_dict=pretrained_state_dict,
-                use_timegan=self.timegan_checkbox.isChecked() if hasattr(self, 'timegan_checkbox') else False,
-                timegan_checkpoint_path=self.timegan_ckpt_path_input.text().strip() if hasattr(self, 'timegan_ckpt_path_input') else "",
-            )
-            self.training_worker.log_update.connect(self.log)
-            self.training_worker.epoch_update.connect(self.on_training_epoch_update)
-            self.training_worker.test_update.connect(self.on_test_metrics_update)
-            self.training_worker.error_update.connect(self.on_training_error)
-            self.training_worker.finished_update.connect(self.on_training_finished)
-            self.training_worker.start()
-            self.is_training_paused = False
-        except Exception as e:
-            self.auto_transfer_phase = None
-            self.log(f"[ERROR] Fine-tuning transition failed: {str(e)}")
-            self.update_step_controls()
 
     def on_training_error(self, message):
         self.is_training_paused = False
-        self.auto_transfer_phase = None
         self.log(f"[ERROR] Training failed: {message}")
         self.update_step_controls()
-
-    def export_training_data_for_colab(self):
-        """Build the dataset and export as .npy files for Google Colab TimeGAN training."""
-        try:
-            # Get current task settings
-            task_name = self.task_selector.currentText() if hasattr(self, 'task_selector') else "Task I (AS+MR)"
-            balance_classes = (
-                hasattr(self, 'balance_classes_checkbox')
-                and self.balance_classes_checkbox.isChecked()
-            )
-
-            self.log(f"[EXPORT] Building dataset for task: {task_name} (balance_classes={balance_classes})...")
-
-            # Build the dataset (same as Step 9 does internally)
-            dataset_info = self.build_training_dataset(task_name, balance_classes=balance_classes, trim_edge_seconds=30)
-            self.last_built_dataset = dataset_info
-
-            x_t = dataset_info['x_tensor']
-            y_t = dataset_info['y_tensor']
-            z_t = dataset_info['z_tensor']
-            label_t = dataset_info['label_tensor']
-            class_names = dataset_info['class_names']
-
-            # Stack into (N, 3, 800)
-            stacked = torch.cat([x_t, y_t, z_t], dim=1)  # (N, 3, 800)
-            segments_np = stacked.numpy()
-            labels_np = label_t.numpy().astype(np.int64)
-            class_names_np = np.array(class_names, dtype=object)
-
-            export_dir = "timegan_colab_data"
-            os.makedirs(export_dir, exist_ok=True)
-
-            np.save(os.path.join(export_dir, "segments.npy"), segments_np)
-            np.save(os.path.join(export_dir, "labels.npy"), labels_np)
-            np.save(os.path.join(export_dir, "class_names.npy"), class_names_np)
-
-            counts = np.bincount(labels_np, minlength=len(class_names))
-            counts_str = ', '.join(f'{class_names[i]}={counts[i]}' for i in range(len(class_names)))
-
-            self.log(f"[EXPORT] ✅ Data exported to '{export_dir}/':")
-            self.log(f"  segments.npy     shape={list(segments_np.shape)}  ({segments_np.nbytes / 1e6:.1f} MB)")
-            self.log(f"  labels.npy       shape={list(labels_np.shape)}")
-            self.log(f"  class_names.npy  {class_names_np.tolist()}")
-            self.log(f"  Class distribution: [{counts_str}]")
-            self.log("")
-            self.log("[EXPORT] ─── Next steps ───")
-            self.log("  1. Go to https://colab.research.google.com")
-            self.log("  2. Upload timegan_colab.ipynb (from this project folder)")
-            self.log("  3. Upload these 3 files from 'timegan_colab_data/' folder")
-            self.log("  4. Run the notebook (Runtime → Run all) — takes ~10 min on GPU")
-            self.log("  5. Download timegan_checkpoint.pt")
-            self.log("  6. Enter its path in the 'Path to timegan_checkpoint.pt' field")
-            self.log("  7. Check 'TimeGAN Oversampling' → click Step 9 to train")
-            self.log("[EXPORT] ─────────────────")
-
-        except Exception as e:
-            self.log(f"[ERROR] Export failed: {e}")
-            import traceback
-            self.log(traceback.format_exc())
 
     def step_save_model(self):
         if self.hvdnet_model is None:

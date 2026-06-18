@@ -22,10 +22,12 @@ class TrainingWorker(QThread):
     def __init__(self, x_tensor, y_tensor, z_tensor, label_tensor, num_classes=5, d=32,
                  num_epochs=100, batch_size=64, learning_rate=0.0003, weight_decay=0.01,
                  test_size=0.2, n_splits=5, random_state=42, multi_label=False,
-                 patient_ids=None, cv_mode="Patient-level K-Fold", use_augmentation=True,
+                 patient_ids=None, cv_mode="Patient-level (80:10:10)", use_augmentation=True,
                  oversample_minority=False, class_names=None, fine_tune=False, 
                  pretrained_state_dict=None, parent=None,
-                 use_timegan=False, timegan_checkpoint_path=""):
+                 use_timegan=False, timegan_checkpoint_path="",
+                 skip_splitting=False, train_indices=None, val_indices=None,
+                 test_indices=None):
         super().__init__(parent)
         self.fine_tune = fine_tune
         self.pretrained_state_dict = pretrained_state_dict
@@ -33,6 +35,10 @@ class TrainingWorker(QThread):
         self.use_timegan = use_timegan
         self.timegan_checkpoint_path = timegan_checkpoint_path
         self.timegan_model = None
+        self.skip_splitting = skip_splitting
+        self.train_indices = train_indices
+        self.val_indices = val_indices
+        self.test_indices = test_indices
         self.x_tensor = x_tensor
         self.y_tensor = y_tensor
         self.z_tensor = z_tensor
@@ -132,9 +138,22 @@ class TrainingWorker(QThread):
             labels_np = self.label_tensor.cpu().numpy()
             all_indices = np.arange(len(labels_np))
 
-            is_patient_level = self.cv_mode in ("Patient-level K-Fold", "Leave-One-Subject-Out (LOSO)")
+            # ── Pre-computed split mode ──
+            if self.skip_splitting:
+                train_idx = self.train_indices
+                val_idx = self.val_indices
+                test_idx = self.test_indices
+                is_patient_level = True
+                self.log_update.emit(
+                    f"Using pre-computed split: train={len(train_idx)}, "
+                    f"val={len(val_idx)}, test={len(test_idx)}"
+                )
+            else:
+                is_patient_level = self.cv_mode in ("Patient-level (80:10:10)", "Patient-level K-Fold")
             
-            if self.cv_mode == "Train on All (No CV)":
+            if self.skip_splitting:
+                pass  # skip all splitting logic below
+            elif self.cv_mode == "Train on All (No CV)":
                 train_idx = all_indices
                 test_idx = np.array([], dtype=int)
                 splitter = None
@@ -320,7 +339,10 @@ class TrainingWorker(QThread):
                     self.use_timegan = False
                     self.timegan_model = None
 
-            if self.cv_mode == "Train on All (No CV)":
+            if self.skip_splitting:
+                # Single fold using pre-computed train/val split
+                split_iter = [(train_idx, val_idx)]
+            elif self.cv_mode == "Train on All (No CV)":
                 split_iter = [(np.arange(len(train_idx)), np.array([], dtype=int))]
             elif is_patient_level:
                 patient_ids_np = np.asarray(self.patient_ids)
@@ -361,7 +383,11 @@ class TrainingWorker(QThread):
 
             for fold_idx, (fold_train_rel, fold_val_rel) in enumerate(split_iter, start=1):
                 self.wait_if_paused()
-                if is_patient_level:
+                if self.skip_splitting:
+                    # Pre-computed indices — already segment-level
+                    fold_train_idx = fold_train_rel
+                    fold_val_idx = fold_val_rel
+                elif is_patient_level:
                     if self.n_splits <= 1 and self.cv_mode != "Leave-One-Subject-Out (LOSO)":
                         fold_train_patients = fold_train_rel
                         fold_val_patients = fold_val_rel
