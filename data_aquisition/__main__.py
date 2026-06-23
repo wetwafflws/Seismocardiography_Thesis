@@ -2,6 +2,7 @@ import sys
 from PyQt5.QtGui import QColor, QPalette
 from PyQt5.QtWidgets import QApplication
 import pyqtgraph as pg
+from .app_config import initialize
 from .styling import BG, TEXT, BG_CARD, BG_PANEL, ACCENT, STYLESHEET
 from .ui import RawScgSvmdWindow
 
@@ -28,6 +29,9 @@ def main():
     palette.setColor(QPalette.HighlightedText, QColor(BG))
     app.setPalette(palette)
     app.setStyleSheet(STYLESHEET)
+
+    # Resolve workspace paths; may prompt on first launch
+    initialize()
 
     window = RawScgSvmdWindow()
     window.show()

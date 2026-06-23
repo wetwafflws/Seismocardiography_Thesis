@@ -20,6 +20,7 @@ import pyqtgraph as pg
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 os.environ.setdefault("PYQTGRAPH_QT_LIB", "PyQt5")
 
+from .app_config import resolve_path
 from .constants import CLASS_NAMES_3, LABEL_COLS
 from .model import HVDNet
 from .data_loader import map_to_3class, load_ground_truth, labels_from_meta, load_segmented_labels, load_cleaned_patient, load_segmented_patient
@@ -153,7 +154,7 @@ class HVDNetInferenceWindow(QMainWindow):
         self.source_combo.addItems(["Dataset 1 (Cleaned) — Data/", "Dataset 2 (Segmented) — Subject_Data_Segmented/"])
         g2l.addWidget(self.source_combo)
 
-        self.data_dir_edit = QLineEdit("Data")
+        self.data_dir_edit = QLineEdit(resolve_path("Data"))
         browse_data = QPushButton("Browse...")
         dr = QHBoxLayout(); dr.addWidget(self.data_dir_edit); dr.addWidget(browse_data)
         self.browse_data_btn = browse_data
@@ -320,12 +321,14 @@ class HVDNetInferenceWindow(QMainWindow):
 
     def _on_source_changed(self):
         idx = self.source_combo.currentIndex()
-        self.data_dir_edit.setText("Data" if idx == 0 else "Subject_Data_Segmented")
+        self.data_dir_edit.setText(
+            resolve_path("Data") if idx == 0 else resolve_path("Subject_Data_Segmented")
+        )
         self._refresh_patients()
 
     def _refresh_patients(self):
         is_cleaned = self.source_combo.currentIndex() == 0
-        data_dir = self.data_dir_edit.text().strip()
+        data_dir = resolve_path(self.data_dir_edit.text().strip())
 
         if not os.path.exists(data_dir):
             self.patient_combo.clear()

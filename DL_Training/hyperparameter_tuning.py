@@ -148,7 +148,7 @@ class HyperparameterTuningWorker(QThread):
 
             # Determine the effective d from pre-trained weights if warm-starting
             fixed_d = None
-            if self.pretrained_state_dict is not None:
+            if isinstance(self.pretrained_state_dict, dict) and len(self.pretrained_state_dict) > 0:
                 # Infer d from the first conv layer weight shape: conv1.weight → (d, 1, k)
                 for key in ('scnn_x.blocks.0.conv1.weight',):
                     if key in self.pretrained_state_dict:
@@ -239,7 +239,7 @@ class HyperparameterTuningWorker(QThread):
                 model = HVDNet(num_classes=self.num_classes, d=d_val).to(device)
 
                 # Warm-start: load compatible keys from pre-trained state dict
-                if self.pretrained_state_dict is not None:
+                if isinstance(self.pretrained_state_dict, dict) and len(self.pretrained_state_dict) > 0:
                     filtered = {
                         k: v for k, v in self.pretrained_state_dict.items()
                         if k in model.state_dict()
@@ -275,11 +275,13 @@ class HyperparameterTuningWorker(QThread):
                 patience = 10
                 best_val_loss = float('inf')
                 early_stop_counter = 0
+                epoch_elapsed = 0.0
 
                 for epoch in range(self.num_epochs):
                     if self._cancel:
                         break
 
+                    epoch_start = time.perf_counter()
                     model.train()
                     running_loss = 0.0
                     correct = 0
@@ -330,8 +332,22 @@ class HyperparameterTuningWorker(QThread):
                             total += labels.size(0)
                             correct += (pred == labels).sum().item()
 
+                    train_loss = running_loss / max(total, 1)
+                    train_acc = 100.0 * correct / max(total, 1)
                     val_loss, val_acc = self._evaluate(model, criterion, val_loader, device)
                     scheduler.step(val_loss)
+                    epoch_time = time.perf_counter() - epoch_start
+                    epoch_elapsed += epoch_time
+
+                    # ── Per-epoch log ──
+                    best_mark = " ★BEST" if val_loss < best_val_loss else ""
+                    self.log_update.emit(
+                        f"  Trial {trial_idx}/{total_trials} "
+                        f"| Epoch {epoch+1:2d}/{self.num_epochs} | "
+                        f"T: loss={train_loss:.4f} acc={train_acc:.2f}% | "
+                        f"V: loss={val_loss:.4f} acc={val_acc:.2f}% | "
+                        f"{epoch_time:.1f}s{best_mark}"
+                    )
 
                     if val_loss < best_val_loss:
                         best_val_loss = val_loss
@@ -339,6 +355,10 @@ class HyperparameterTuningWorker(QThread):
                     else:
                         early_stop_counter += 1
                         if early_stop_counter >= patience:
+                            self.log_update.emit(
+                                f"  ⏹ Early stop at epoch {epoch+1} "
+                                f"(no improvement for {patience} epochs)"
+                            )
                             break
 
                 trial_elapsed = time.perf_counter() - trial_start
@@ -347,11 +367,12 @@ class HyperparameterTuningWorker(QThread):
                 )
 
                 self.log_update.emit(
-                    f"  → val_loss={val_loss_final:.4f}, val_acc={val_acc_final:.2f}% "
+                    f"  ✓ Trial {trial_idx}/{total_trials} done — "
+                    f"best_val_loss={best_val_loss:.4f} "
                     f"({trial_elapsed:.1f}s)"
                 )
 
-                results.append((config, val_loss_final, val_acc_final, trial_elapsed))
+                results.append((config, best_val_loss, val_acc_final, trial_elapsed))
                 self.trial_update.emit(
                     trial_idx, total_trials, config,
                     val_loss_final, val_acc_final, trial_elapsed,

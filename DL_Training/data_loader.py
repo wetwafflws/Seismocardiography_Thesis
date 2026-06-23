@@ -8,9 +8,10 @@ from scipy import signal
 
 class HVDNetDataLoader:
     def __init__(self, data_dir="Data"):
-        self.data_dir = data_dir
-        self.saved_peaks_dir = "Saved_Peaks"
-        self.subject_data_dir = "Subject_Data_Segmented"
+        from .app_config import resolve_path
+        self.data_dir = resolve_path(data_dir)
+        self.saved_peaks_dir = resolve_path("Saved_Peaks")
+        self.subject_data_dir = resolve_path("Subject_Data_Segmented")
         self.target_fs = 256  # The paper standardizes to 256 Hz 
         self.label_columns = [
             "Moderate or greater MS",

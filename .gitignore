@@ -36,3 +36,6 @@ timegan_colab_data/
 
 # PyQt5 UI cache
 *.pyc
+
+# LaTeX walkthrough (personal study document)
+LaTeX_Walkthrough/

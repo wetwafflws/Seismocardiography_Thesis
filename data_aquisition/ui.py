@@ -37,6 +37,7 @@ from .styling import (
     FONT_MONO, FONT_UI, STYLESHEET,
     REQUIRED_COLS, OPTIONAL_PPG_COL, DEFAULT_SEARCH_DIR, META_SUFFIX,
     ML_EXPORT_DIR, ML_TARGET_FS,
+    get_default_search_dir, get_ml_export_dir,
 )
 from .utils import make_plot_widget, raw_to_g, ppg_norm
 from .widgets import MplCanvas, MplPlotWidget
@@ -217,7 +218,7 @@ class RawScgSvmdWindow(QMainWindow):
         self.source_mode.addItems(["Workspace CSV", "Open CSV"])
         source_layout.addWidget(self.source_mode)
 
-        self.search_dir_edit = QLineEdit(DEFAULT_SEARCH_DIR)
+        self.search_dir_edit = QLineEdit(get_default_search_dir())
         self.refresh_files_button = QPushButton("Refresh Workspace Files")
         source_layout.addWidget(QLabel("Search folder"))
         source_layout.addWidget(self.search_dir_edit)
@@ -743,7 +744,7 @@ class RawScgSvmdWindow(QMainWindow):
         self.save_ppg_json_check.setEnabled(enabled)
 
     def _refresh_workspace_files(self):
-        search_dir = Path(self.search_dir_edit.text().strip() or DEFAULT_SEARCH_DIR)
+        search_dir = Path(self.search_dir_edit.text().strip() or get_default_search_dir())
         self.date_combo.clear()
         self.file_combo.clear()
         self.date_to_files = {}
@@ -992,7 +993,7 @@ class RawScgSvmdWindow(QMainWindow):
         self._update_source_controls()
 
         date_folder = path_obj.parent.name
-        search_dir = Path(self.search_dir_edit.text().strip() or DEFAULT_SEARCH_DIR)
+        search_dir = Path(self.search_dir_edit.text().strip() or get_default_search_dir())
         if not date_folder or date_folder == search_dir.name:
             date_folder = "Root"
 
@@ -1383,8 +1384,7 @@ class RawScgSvmdWindow(QMainWindow):
                 ppg_raw_series = ppg_df[OPTIONAL_PPG_COL].to_numpy(dtype=float)
                 _, ppg_fs = _compute_rate_from_ts(ppg_df["timestamp_ms"].to_numpy(dtype=float))
 
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-        output_base = os.path.join(script_dir, ML_EXPORT_DIR)
+        output_base = get_ml_export_dir()
         try:
             exported = export_subject_for_ml(
                 scg_df,
@@ -1412,7 +1412,7 @@ class RawScgSvmdWindow(QMainWindow):
         )
 
     def _batch_export_for_ml(self):
-        search_dir = Path(self.search_dir_edit.text().strip() or DEFAULT_SEARCH_DIR)
+        search_dir = Path(self.search_dir_edit.text().strip() or get_default_search_dir())
         if not search_dir.exists() or not search_dir.is_dir():
             QMessageBox.warning(self, "Missing folder", "Workspace folder does not exist.")
             return
@@ -1423,8 +1423,7 @@ class RawScgSvmdWindow(QMainWindow):
             QMessageBox.information(self, "No files", "No CSV files found for batch export.")
             return
 
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-        output_base = os.path.join(script_dir, ML_EXPORT_DIR)
+        output_base = get_ml_export_dir()
 
         exported_paths = []
         skipped_paths = []
@@ -1608,7 +1607,7 @@ class RawScgSvmdWindow(QMainWindow):
         self.batch_recap_view.setHtml(html)
 
     def _batch_full_record_analysis(self):
-        search_dir = Path(self.search_dir_edit.text().strip() or DEFAULT_SEARCH_DIR)
+        search_dir = Path(self.search_dir_edit.text().strip() or get_default_search_dir())
         if not search_dir.exists() or not search_dir.is_dir():
             QMessageBox.warning(self, "Missing folder", "Workspace folder does not exist.")
             return

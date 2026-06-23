@@ -23,6 +23,7 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt, QRectF
 import pyqtgraph as pg
 
+from .app_config import resolve_path
 from .model import SCNN_Module, LSTM_Module, SA_Module, HVDNet
 from .data_loader import HVDNetDataLoader
 from .training import TrainingWorker
@@ -70,7 +71,7 @@ class HVDMainWindow(QMainWindow):
         self.current_num_epochs = 100
         self.current_n_splits = 5
         
-        self.loader = HVDNetDataLoader(data_dir="Data/") # Assumes scripts and data are in the same folder
+        self.loader = HVDNetDataLoader(data_dir="Data")
         
         # UI Setup
         main_widget = QWidget()
@@ -158,7 +159,7 @@ class HVDMainWindow(QMainWindow):
         hp_row1 = QHBoxLayout()
         self.hp_start_btn = QPushButton("Start HP Tuning (Grid)")
         self.hp_start_btn.setToolTip("Run grid search over the configured hyperparameters.")
-        self.hp_start_btn.clicked.connect(self.step_start_hp_tuning)
+        self.hp_start_btn.clicked.connect(lambda checked: self.step_start_hp_tuning())
         self.hp_epochs_input = QLineEdit("30")
         self.hp_epochs_input.setMaximumWidth(60)
         self.hp_epochs_input.setToolTip("Epochs per trial (fewer = faster but less accurate)")
@@ -178,6 +179,7 @@ class HVDMainWindow(QMainWindow):
         self._hp_param_grid = None          # list of config dicts from the dialog
         self._best_hp_params = None         # best config dict, consumed by step_train_model
         self._hp_tuning_worker = None
+        self.last_built_dataset = None      # built by step_train_model or step_start_hp_tuning
 
         self.augmentation_checkbox = QCheckBox("Enable Time-Series Augmentation")
         self.augmentation_checkbox.setToolTip("Adds random noise and scaling to SCG signals during training to prevent overfitting.")
@@ -1513,15 +1515,29 @@ class HVDMainWindow(QMainWindow):
             self.log("[HP] Param configuration cancelled.")
 
     def step_start_hp_tuning(self, pretrained_state_dict=None):
-        """Launch the HyperparameterTuningWorker in a background thread."""
-        # If called without args from the button click, pretrained_state_dict is None
+        """Launch the HyperparameterTuningWorker in a background thread.
+
+        If *pretrained_state_dict* is provided (warm-start mode), the
+        ``d`` parameter is inferred from the loaded weights and fixed
+        during tuning.
+        """
         is_warm_start = pretrained_state_dict is not None
 
+        # ── Auto-configure default grid if none set ──
         if self._hp_param_grid is None or len(self._hp_param_grid) == 0:
-            self.log("[HP] No param grid configured. Click 'Configure HP Params' first.")
-            return
+            self.log("[HP] No param grid configured — using default grid.")
+            from .hyperparameter_tuning import build_param_grid
+            default_ranges = {
+                'd': [32, 64],
+                'batch_size': [32, 64],
+                'learning_rate': [1e-4, 3e-4],
+                'weight_decay': [0, 0.001],
+            }
+            self._hp_param_grid = build_param_grid(default_ranges)
+            self.log(f"[HP] Default grid: {len(self._hp_param_grid)} config(s) "
+                     f"({default_ranges})")
 
-        # Build the dataset if not already built
+        # ── Build dataset if not already in memory ──
         if self.last_built_dataset is None:
             task_name = self.task_selector.currentText()
             balance_classes = (
@@ -1539,7 +1555,7 @@ class HVDMainWindow(QMainWindow):
         else:
             dataset_info = self.last_built_dataset
 
-        # Compute the 80:10:10 split
+        # ── Compute the 80:10:10 split ──
         patient_ids = dataset_info.get('patient_ids')
         if patient_ids is None:
             self.log("[ERROR] Patient IDs required for HP tuning split.")
@@ -1560,7 +1576,7 @@ class HVDMainWindow(QMainWindow):
 
         task_name = self.task_selector.currentText()
 
-        # Determine epochs per trial
+        # ── Determine epochs per trial ──
         try:
             hp_epochs = int(self.hp_epochs_input.text().strip())
         except ValueError:

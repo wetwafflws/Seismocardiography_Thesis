@@ -227,3 +227,15 @@ DEFAULT_SEARCH_DIR = "SUBJECT_Data"
 META_SUFFIX = "_meta.json"
 ML_EXPORT_DIR = "Subject_Data_Segmented"
 ML_TARGET_FS = 256
+
+
+def get_default_search_dir():
+    """Resolve DEFAULT_SEARCH_DIR against the configured workspace root."""
+    from .app_config import resolve_path
+    return resolve_path(DEFAULT_SEARCH_DIR)
+
+
+def get_ml_export_dir():
+    """Resolve ML_EXPORT_DIR against the configured workspace root."""
+    from .app_config import resolve_path
+    return resolve_path(ML_EXPORT_DIR)
