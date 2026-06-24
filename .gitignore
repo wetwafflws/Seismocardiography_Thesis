@@ -14,6 +14,7 @@ env/
 .DS_Store
 *.swp
 *.swo
+*.numbers
 
 # IDE
 .idea/
@@ -30,6 +31,9 @@ SUBJECT_Data/
 Subject_Data_Segmented/
 Saved_Peaks/
 timegan_colab_data/
+
+# All CSV files (raw data, cleaned data, metadata, etc.)
+*.csv
 
 # Jupyter Notebook checkpoints
 .ipynb_checkpoints/

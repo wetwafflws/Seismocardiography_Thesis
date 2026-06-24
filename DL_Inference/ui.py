@@ -8,7 +8,8 @@ import pandas as pd
 import torch
 import torch.nn as nn
 from scipy import signal
-from PyQt5.QtCore import Qt
+import scipy.ndimage
+from PyQt5.QtCore import Qt, QRectF
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QLineEdit, QPushButton, QTextEdit, QFileDialog, QComboBox,
@@ -102,6 +103,8 @@ class HVDNetInferenceWindow(QMainWindow):
         self.device = get_best_torch_device()
         self.labels_lookup = {}
         self._patient_list_cache = []
+        self._attention_segment_idx = 0
+        self._attention_view_mode = 0  # 0=Whole Signal, 1=Segment Heatmap
 
         self._build_ui()
         self._connect_signals()
@@ -198,9 +201,10 @@ class HVDNetInferenceWindow(QMainWindow):
         self.side.addStretch()
 
     def _build_tabs(self):
-        self.res_tab = QWidget(); self.sig_tab = QWidget(); self.log_tab = QWidget()
+        self.res_tab = QWidget(); self.sig_tab = QWidget(); self.attn_tab = QWidget(); self.log_tab = QWidget()
         self.tabs.addTab(self.res_tab, "Results")
         self.tabs.addTab(self.sig_tab, "Signals")
+        self.tabs.addTab(self.attn_tab, "Attention")
         self.tabs.addTab(self.log_tab, "Logs")
 
         # Results
@@ -228,6 +232,43 @@ class HVDNetInferenceWindow(QMainWindow):
         for i in range(1, 4):
             self.ax[i].setXLink(self.ax[0])
 
+        # Attention
+        al = QVBoxLayout(self.attn_tab)
+        al.setContentsMargins(10, 10, 10, 10)
+
+        # Attention controls
+        attn_controls = QHBoxLayout()
+        self.attn_view_combo = QComboBox()
+        self.attn_view_combo.addItems(["Whole Signal", "Segment Heatmap"])
+        self.attn_view_combo.currentIndexChanged.connect(self._on_attn_view_changed)
+        self.attn_prev_btn = QPushButton("< Prev Segment")
+        self.attn_prev_btn.clicked.connect(self._on_attn_prev)
+        self.attn_next_btn = QPushButton("Next Segment >")
+        self.attn_next_btn.clicked.connect(self._on_attn_next)
+        self.attn_seg_label = QLabel("Segment: -- / --")
+        self.attn_seg_label.setStyleSheet(f"color:{TEXT_DIM};font-size:10px;padding:0 8px;")
+        attn_controls.addWidget(QLabel("View:"))
+        attn_controls.addWidget(self.attn_view_combo)
+        attn_controls.addWidget(self.attn_prev_btn)
+        attn_controls.addWidget(self.attn_next_btn)
+        attn_controls.addWidget(self.attn_seg_label)
+        attn_controls.addStretch()
+        al.addLayout(attn_controls)
+
+        self.attn_gw = pg.GraphicsLayoutWidget()
+        self.attn_gw.setBackground(BG_PANEL)
+        al.addWidget(self.attn_gw)
+
+        self.attn_ax = [self.attn_gw.addPlot(row=i, col=0) for i in range(3)]
+        attn_labels = ['AccX Attention', 'AccY Attention', 'AccZ Attention']
+        for i, p in enumerate(self.attn_ax):
+            p.setLabel('left', attn_labels[i])
+            p.showGrid(x=True, y=True, alpha=0.25)
+            p.setClipToView(True)
+        self.attn_ax[2].setLabel('bottom', 'Samples')
+        for i in range(1, 3):
+            self.attn_ax[i].setXLink(self.attn_ax[0])
+
         # Logs
         ll = QVBoxLayout(self.log_tab)
         self.log_text = QTextEdit()
@@ -243,6 +284,26 @@ class HVDNetInferenceWindow(QMainWindow):
         self.source_combo.currentIndexChanged.connect(self._on_source_changed)
         self.patient_combo.currentIndexChanged.connect(self._on_patient_changed)
         self.run_btn.clicked.connect(self._run_inference)
+
+    def _on_attn_view_changed(self, idx):
+        self._attention_view_mode = idx
+        self._render_attention()
+
+    def _on_attn_prev(self):
+        if self.inference_result is None:
+            return
+        segments = self.inference_result.get('segments', [])
+        if self._attention_segment_idx > 0:
+            self._attention_segment_idx -= 1
+            self._render_attention()
+
+    def _on_attn_next(self):
+        if self.inference_result is None:
+            return
+        segments = self.inference_result.get('segments', [])
+        if self._attention_segment_idx < len(segments) - 1:
+            self._attention_segment_idx += 1
+            self._render_attention()
 
     # ── Actions ─────────────────────────────────────────────────────────────
 
@@ -461,6 +522,12 @@ class HVDNetInferenceWindow(QMainWindow):
 
     def _on_finished(self, result):
         self.inference_result = result
+        # Clear cached attention data so it's rebuilt on next render
+        for attr in ('_attn_full', '_attn_segments'):
+            if hasattr(self, attr):
+                delattr(self, attr)
+        self._attention_segment_idx = 0
+
         cnames = self.model_meta['class_names']
         probs = result['mean_probabilities']
         pred = result['prediction']
@@ -477,6 +544,7 @@ class HVDNetInferenceWindow(QMainWindow):
         self._on_patient_changed()
         self._update_results_browser(result)
         self._update_plots(result)
+        self._render_attention()
         self._update_controls()
 
     def _on_error(self, msg):
@@ -537,16 +605,162 @@ class HVDNetInferenceWindow(QMainWindow):
         filtered = result['filtered_signals']
         data = result['patient_data']
         for p in self.ax: p.clear()
-        acc = [filtered['AccX'], filtered['AccY'], filtered['AccZ'], data['signals']['ECG']]
+        # Use filtered signals for ALL channels (including ECG/PPG) for visual consistency.
+        acc = [filtered['AccX'], filtered['AccY'], filtered['AccZ'], filtered['ECG']]
         t = np.arange(len(acc[0]))
         for i, (vals, color) in enumerate(zip(acc, [COLORS_SCG[0], COLORS_SCG[1], COLORS_SCG[2], ACCENT2])):
             self.ax[i].plot(t, vals, pen=pg.mkPen(color, width=1))
         peaks = np.asarray(data['r_peaks_indices'], dtype=int)
         for peak in peaks[:200]:
             self.ax[3].addLine(x=float(peak), pen=pg.mkPen((255, 255, 0, 80), width=1))
-        self.ax[0].setTitle(f'<span style="color:{TEXT_DIM};font-size:10px;">Patient {data.get("patient_id","")} — Filtered Signals</span>')
+        self.ax[0].setTitle(f'<span style="color:{TEXT_DIM};font-size:10px;">Patient {data.get("patient_id","")} — Filtered Signals (1–30 Hz)</span>')
         self.ax[0].setXRange(0, min(2560, len(acc[0])), padding=0.01)
         self.tabs.setCurrentWidget(self.sig_tab)
+
+    # ── Attention helpers ───────────────────────────────────────────────────
+
+    def resize_attention_to_length(self, attention_values, target_len):
+        attention_values = np.asarray(attention_values, dtype=float).reshape(-1)
+        if target_len <= 0:
+            return np.asarray([], dtype=float)
+        if len(attention_values) == 0:
+            return np.zeros(target_len, dtype=float)
+        scale = target_len / max(len(attention_values), 1)
+        resized = scipy.ndimage.zoom(attention_values, scale, order=1)
+        if len(resized) < target_len:
+            resized = np.pad(resized, (0, target_len - len(resized)), mode='edge')
+        return resized[:target_len]
+
+    def plot_attention_overlay(self, signal_values, attention_values, plot_item, axis_name, title_prefix):
+        plot_item.clear()
+        signal_values = np.asarray(signal_values, dtype=float)
+        attention_values = np.asarray(attention_values, dtype=float)
+        if len(signal_values) == 0 or len(attention_values) == 0:
+            return
+
+        scale = len(signal_values) / max(len(attention_values), 1)
+        attn_upsampled = scipy.ndimage.zoom(attention_values, scale, order=1)
+        if len(attn_upsampled) < len(signal_values):
+            attn_upsampled = np.pad(attn_upsampled, (0, len(signal_values) - len(attn_upsampled)), mode='edge')
+        attn_upsampled = attn_upsampled[:len(signal_values)]
+
+        y_min = float(np.min(signal_values) - 0.5)
+        y_max = float(np.max(signal_values) + 0.5)
+        x = np.arange(len(signal_values), dtype=float)
+
+        heatmap_data = np.expand_dims(attn_upsampled, axis=1)
+        image_item = pg.ImageItem(heatmap_data)
+        image_item.setRect(QRectF(0, y_min, len(signal_values), max(y_max - y_min, 1e-6)))
+        image_item.setOpacity(0.45)
+        cmap = pg.colormap.get('CET-L4')
+        image_item.setLookupTable(cmap.getLookupTable())
+        image_item.setZValue(0)
+        plot_item.addItem(image_item)
+
+        curve = pg.PlotCurveItem(x, signal_values, pen=pg.mkPen('#d62728', width=2))
+        curve.setZValue(1)
+        plot_item.addItem(curve)
+        plot_item.setTitle(f"{title_prefix} - {axis_name} Axis Attention")
+        plot_item.setLabel('left', f'{axis_name} Amplitude')
+        plot_item.setLabel('bottom', 'Samples')
+        plot_item.setXRange(0, len(signal_values), padding=0)
+        plot_item.setYRange(y_min, y_max, padding=0)
+        plot_item.showGrid(x=True, y=True, alpha=0.25)
+
+    def _build_attention_data(self, result):
+        """Build full-signal aggregated attention and per-segment attention data."""
+        attns_x, attns_y, attns_z = result['attentions']
+        segments = result['segments']
+        filtered = result['filtered_signals']
+        signal_length = len(filtered['AccX'])
+
+        full_attn_sum = {'X': np.zeros(signal_length, dtype=float),
+                         'Y': np.zeros(signal_length, dtype=float),
+                         'Z': np.zeros(signal_length, dtype=float)}
+        full_attn_cnt = {'X': np.zeros(signal_length, dtype=float),
+                         'Y': np.zeros(signal_length, dtype=float),
+                         'Z': np.zeros(signal_length, dtype=float)}
+
+        segment_attn_data = []
+        for idx, seg in enumerate(segments):
+            s, e = int(seg['start_idx']), int(seg['end_idx'])
+            seg_len = e - s
+            ax = attns_x[idx].squeeze().detach().cpu().numpy()
+            ay = attns_y[idx].squeeze().detach().cpu().numpy()
+            az = attns_z[idx].squeeze().detach().cpu().numpy()
+
+            for axis_name, attn_arr in [('X', ax), ('Y', ay), ('Z', az)]:
+                resized = self.resize_attention_to_length(attn_arr, seg_len)
+                full_attn_sum[axis_name][s:e] += resized
+                full_attn_cnt[axis_name][s:e] += 1.0
+
+            segment_attn_data.append({
+                'segment_idx': idx,
+                'start_idx': s, 'end_idx': e,
+                'signal_x': filtered['AccX'][s:e],
+                'signal_y': filtered['AccY'][s:e],
+                'signal_z': filtered['AccZ'][s:e],
+                'attention_x': ax,
+                'attention_y': ay,
+                'attention_z': az,
+            })
+
+        full_attn = {}
+        for axis in ('X', 'Y', 'Z'):
+            full_attn[axis] = np.divide(
+                full_attn_sum[axis], full_attn_cnt[axis],
+                out=np.zeros_like(full_attn_sum[axis]),
+                where=full_attn_cnt[axis] > 0,
+            )
+        return full_attn, segment_attn_data
+
+    def _render_attention(self):
+        result = self.inference_result
+        if result is None:
+            return
+
+        # Build attention data if not already cached
+        if not hasattr(self, '_attn_full') or not hasattr(self, '_attn_segments'):
+            self._attn_full, self._attn_segments = self._build_attention_data(result)
+
+        segments = result['segments']
+        cnames = self.model_meta['class_names']
+        pred = result['prediction']
+        ns = len(segments)
+
+        for p in self.attn_ax:
+            p.clear()
+
+        if self._attention_view_mode == 0:
+            # Whole Signal: show aggregated attention overlay on full filtered signals
+            filtered = result['filtered_signals']
+            title = f"Inference — Whole Signal Attention | Prediction: {cnames[pred]}"
+            self.plot_attention_overlay(filtered['AccX'], self._attn_full['X'],
+                                        self.attn_ax[0], 'X', title)
+            self.plot_attention_overlay(filtered['AccY'], self._attn_full['Y'],
+                                        self.attn_ax[1], 'Y', title)
+            self.plot_attention_overlay(filtered['AccZ'], self._attn_full['Z'],
+                                        self.attn_ax[2], 'Z', title)
+            self.attn_seg_label.setText(f"Segment: -- / {ns}")
+            self.attn_prev_btn.setEnabled(False)
+            self.attn_next_btn.setEnabled(False)
+        else:
+            # Segment Heatmap: show one segment at a time
+            idx = min(self._attention_segment_idx, len(self._attn_segments) - 1)
+            seg_data = self._attn_segments[idx]
+            seg = segments[idx]
+            title = f"Inference — Segment {idx + 1}/{ns} | Prediction: {cnames[pred]}"
+            self.plot_attention_overlay(seg_data['signal_x'], seg_data['attention_x'],
+                                        self.attn_ax[0], 'X', title)
+            self.plot_attention_overlay(seg_data['signal_y'], seg_data['attention_y'],
+                                        self.attn_ax[1], 'Y', title)
+            self.plot_attention_overlay(seg_data['signal_z'], seg_data['attention_z'],
+                                        self.attn_ax[2], 'Z', title)
+            self.attn_seg_label.setText(f"Segment: {idx + 1} / {ns}")
+            self.attn_prev_btn.setEnabled(idx > 0)
+            self.attn_next_btn.setEnabled(idx < ns - 1)
+
+        self.tabs.setCurrentWidget(self.attn_tab)
 
     def _update_controls(self):
         running = self.worker is not None and self.worker.isRunning()
@@ -554,5 +768,9 @@ class HVDNetInferenceWindow(QMainWindow):
         self.run_btn.setText("Running..." if running else "Run Inference")
         self.load_model_btn.setEnabled(bool(self.model_path.text().strip()))
         self.refresh_btn.setEnabled(bool(self.data_dir_edit.text().strip()))
+        has_result = self.inference_result is not None
+        self.attn_prev_btn.setEnabled(has_result)
+        self.attn_next_btn.setEnabled(has_result)
+        self.attn_view_combo.setEnabled(has_result)
 
 
