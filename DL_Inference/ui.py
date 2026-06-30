@@ -22,7 +22,7 @@ os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 os.environ.setdefault("PYQTGRAPH_QT_LIB", "PyQt5")
 
 from .app_config import resolve_path
-from .constants import CLASS_NAMES_3, LABEL_COLS
+from .constants import CLASS_NAMES_3, LABEL_COLS, TARGET_FS
 from .model import HVDNet
 from .data_loader import map_to_3class, load_ground_truth, labels_from_meta, load_segmented_labels, load_cleaned_patient, load_segmented_patient
 from .utils import get_best_torch_device
@@ -89,6 +89,113 @@ def make_plot(title=""):
     if title:
         pw.setTitle(f'<span style="color:{TEXT_DIM};font-size:9px;letter-spacing:2px;">{title}</span>')
     return pw
+
+
+# ── Medical Grid Helpers ─────────────────────────────────────────────────────
+# Standardized grid colors for different signal modalities.
+
+ECG_GRID_PEN  = pg.mkPen("#FFA0A0", width=1)   # pink (standard ECG paper)
+SCG_GRID_PEN  = pg.mkPen("#B0C0D8", width=1)   # blue-gray
+PPG_GRID_PEN  = pg.mkPen("#A0D0A0", width=1)   # green-gray
+
+
+def clear_grids(plot_item):
+    """Remove all GridItem instances from a plot."""
+    for item in plot_item.items[:]:
+        if isinstance(item, pg.GridItem):
+            plot_item.removeItem(item)
+
+
+def setup_ecg_grid(plot_item):
+    """Apply a standardized ECG grid (pink, 0.2s/0.5mV major, 0.04s/0.1mV minor).
+
+    Grid x-spacing in seconds:
+      - Minor x-spacing = 0.04 s  (= 1 small square)
+      - Major x-spacing = 0.20 s  (= 1 large square)
+      - Minor y-spacing = 0.1   (mV on standard ECG paper)
+      - Major y-spacing = 0.5   (mV)
+    """
+    clear_grids(plot_item)
+    plot_item.showGrid(x=False, y=False)
+
+    minor = pg.GridItem(pen=pg.mkPen("#FFB0B0", width=2), textPen=None)
+    minor.setTickSpacing(x=[0.04], y=[0.1])
+    plot_item.addItem(minor)
+
+    major = pg.GridItem(pen=pg.mkPen("#FF5050", width=2), textPen=None)
+    major.setTickSpacing(x=[0.20], y=[0.5])
+    plot_item.addItem(major)
+
+
+def setup_ppg_grid(plot_item):
+    """Apply a PPG-style grid (green tones)."""
+    clear_grids(plot_item)
+    plot_item.showGrid(x=False, y=False)
+
+    minor = pg.GridItem(pen=pg.mkPen("#A8D0A8", width=2), textPen=None)
+    minor.setTickSpacing(x=[0.04], y=[None])
+    plot_item.addItem(minor)
+
+    major = pg.GridItem(pen=pg.mkPen("#60A060", width=2), textPen=None)
+    major.setTickSpacing(x=[0.20], y=[None])
+    plot_item.addItem(major)
+
+
+def setup_scg_grid(plot_item):
+    """Apply an SCG-style grid (blue-gray tones) with fixed y-spacing.
+
+    Default y-range is ±0.2 g with 10 divisions:
+      - Minor y-spacing = 0.04 g  (= 1 square)
+      - Major y-spacing = 0.20 g  (= 5 squares)
+    Grid x-spacing in seconds:
+      - Minor x-spacing = 0.04 s
+      - Major x-spacing = 0.20 s
+    """
+    clear_grids(plot_item)
+    plot_item.showGrid(x=False, y=False)
+
+    minor = pg.GridItem(pen=pg.mkPen("#8898B0", width=2), textPen=None)
+    minor.setTickSpacing(x=[0.04], y=[0.04])
+    plot_item.addItem(minor)
+
+    major = pg.GridItem(pen=pg.mkPen("#506880", width=2), textPen=None)
+    major.setTickSpacing(x=[0.20], y=[0.20])
+    plot_item.addItem(major)
+
+
+def _auto_y_spacing(plot_item, data, target_minor_divs=12):
+    """Auto-configure y-tick spacing so the grid roughly matches the data range.
+
+    Note: ECG grids have their own fixed spacing and should not be passed here.
+    """
+    if len(data) == 0:
+        return
+    drange = float(np.ptp(data))
+    if drange < 1e-12:
+        return
+    raw_step = drange / target_minor_divs
+    # Round to a "nice" number
+    order = 10 ** np.floor(np.log10(raw_step))
+    raw_step /= order
+    if raw_step < 1.5:
+        nice_step = 1.0
+    elif raw_step < 3.5:
+        nice_step = 2.0
+    elif raw_step < 7.5:
+        nice_step = 5.0
+    else:
+        nice_step = 10.0
+    minor_step = nice_step * order
+    major_step = minor_step * 5
+
+    # Replace y-spacing on the existing GridItems
+    for item in plot_item.items:
+        if isinstance(item, pg.GridItem):
+            xs, ys = item.opts['tickSpacing']
+            new_ys = list(ys)
+            for i in range(len(new_ys)):
+                new_ys[i] = major_step if i >= len(new_ys) // 2 else minor_step
+            item.setTickSpacing(x=xs, y=new_ys)
 class HVDNetInferenceWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -223,12 +330,12 @@ class HVDNetInferenceWindow(QMainWindow):
         sl.addWidget(self.gw)
 
         self.ax = [self.gw.addPlot(row=i, col=0) for i in range(4)]
-        labels = ['AccX', 'AccY', 'AccZ', 'PPG']
+        labels = ['AccX (g)', 'AccY (g)', 'AccZ (g)', 'PPG (a.u.)']
         for i, p in enumerate(self.ax):
             p.setLabel('left', labels[i])
-            p.showGrid(x=True, y=True, alpha=0.25)
             p.setClipToView(True)
-        self.ax[3].setLabel('bottom', 'Samples')
+            setup_scg_grid(p)  # default grid before inference
+        self.ax[3].setLabel('bottom', 'Time (s)')
         for i in range(1, 4):
             self.ax[i].setXLink(self.ax[0])
 
@@ -260,12 +367,12 @@ class HVDNetInferenceWindow(QMainWindow):
         al.addWidget(self.attn_gw)
 
         self.attn_ax = [self.attn_gw.addPlot(row=i, col=0) for i in range(3)]
-        attn_labels = ['AccX Attention', 'AccY Attention', 'AccZ Attention']
+        attn_labels = ['AccX (g)', 'AccY (g)', 'AccZ (g)']
         for i, p in enumerate(self.attn_ax):
             p.setLabel('left', attn_labels[i])
-            p.showGrid(x=True, y=True, alpha=0.25)
             p.setClipToView(True)
-        self.attn_ax[2].setLabel('bottom', 'Samples')
+            setup_scg_grid(p)
+        self.attn_ax[2].setLabel('bottom', 'Time (s)')
         for i in range(1, 3):
             self.attn_ax[i].setXLink(self.attn_ax[0])
 
@@ -604,17 +711,55 @@ class HVDNetInferenceWindow(QMainWindow):
     def _update_plots(self, result):
         filtered = result['filtered_signals']
         data = result['patient_data']
+        dataset = data.get('dataset', 'Cleaned')
+        # Dataset 1 (Cleaned) → 4th channel is actual ECG
+        # Dataset 2 (Segmented) → 4th channel is PPG
+        is_ecg = (dataset == 'Cleaned')
+
         for p in self.ax: p.clear()
-        # Use filtered signals for ALL channels (including ECG/PPG) for visual consistency.
-        acc = [filtered['AccX'], filtered['AccY'], filtered['AccZ'], filtered['ECG']]
-        t = np.arange(len(acc[0]))
-        for i, (vals, color) in enumerate(zip(acc, [COLORS_SCG[0], COLORS_SCG[1], COLORS_SCG[2], ACCENT2])):
-            self.ax[i].plot(t, vals, pen=pg.mkPen(color, width=1))
+
+        # Rebuild grids for each signal type
+        # SCG channels (AccX, AccY, AccZ) use SCG grid
+        for i in range(3):
+            setup_scg_grid(self.ax[i])
+
+        # 4th channel grid: ECG or PPG style
+        if is_ecg:
+            setup_ecg_grid(self.ax[3])
+        else:
+            setup_ppg_grid(self.ax[3])
+
+        # Update 4th channel label: ECG (cleaned) or PPG (segmented) with units
+        self.ax[3].setLabel('left', 'ECG (mV)' if is_ecg else 'PPG (a.u.)')
+
+        # Plot filtered (not normalized) signals — y-axis shows actual values
+        sig_keys = ['AccX', 'AccY', 'AccZ', 'ECG']
+        colors   = [COLORS_SCG[0], COLORS_SCG[1], COLORS_SCG[2], ACCENT2]
+        t = np.arange(len(filtered[sig_keys[0]])) / TARGET_FS
+        for i, (key, color) in enumerate(zip(sig_keys, colors)):
+            vals = filtered[key]
+            self.ax[i].plot(t, vals, pen=pg.mkPen(color, width=1.5))
+
+            if i < 3:
+                # SCG channels: fixed y-range ±0.2 g
+                self.ax[i].setYRange(-0.2, 0.2, padding=0)
+            elif not is_ecg:
+                # PPG: auto y-spacing
+                _auto_y_spacing(self.ax[i], vals)
+
+        # Peak markers on the 4th (ECG/PPG) channel, converted to seconds
         peaks = np.asarray(data['r_peaks_indices'], dtype=int)
         for peak in peaks[:200]:
-            self.ax[3].addLine(x=float(peak), pen=pg.mkPen((255, 255, 0, 80), width=1))
-        self.ax[0].setTitle(f'<span style="color:{TEXT_DIM};font-size:10px;">Patient {data.get("patient_id","")} — Filtered Signals (1–30 Hz)</span>')
-        self.ax[0].setXRange(0, min(2560, len(acc[0])), padding=0.01)
+            self.ax[3].addLine(x=float(peak) / TARGET_FS, pen=pg.mkPen((255, 255, 0, 80), width=1))
+
+        pname = data.get("patient_id", "")
+        sig_label = "ECG" if is_ecg else "PPG"
+        self.ax[0].setTitle(
+            f'<span style="color:{TEXT_DIM};font-size:10px;">'
+            f'Patient {pname} — Filtered Signals (1–30 Hz) | 4th ch: {sig_label}'
+            f'</span>'
+        )
+        self.ax[0].setXRange(0, min(10.0, len(filtered[sig_keys[0]]) / TARGET_FS), padding=0.01)
         self.tabs.setCurrentWidget(self.sig_tab)
 
     # ── Attention helpers ───────────────────────────────────────────────────
@@ -631,7 +776,7 @@ class HVDNetInferenceWindow(QMainWindow):
             resized = np.pad(resized, (0, target_len - len(resized)), mode='edge')
         return resized[:target_len]
 
-    def plot_attention_overlay(self, signal_values, attention_values, plot_item, axis_name, title_prefix):
+    def plot_attention_overlay(self, signal_values, attention_values, plot_item, axis_name, title_prefix, show_grid=False):
         plot_item.clear()
         signal_values = np.asarray(signal_values, dtype=float)
         attention_values = np.asarray(attention_values, dtype=float)
@@ -644,28 +789,37 @@ class HVDNetInferenceWindow(QMainWindow):
             attn_upsampled = np.pad(attn_upsampled, (0, len(signal_values) - len(attn_upsampled)), mode='edge')
         attn_upsampled = attn_upsampled[:len(signal_values)]
 
-        y_min = float(np.min(signal_values) - 0.5)
-        y_max = float(np.max(signal_values) + 0.5)
-        x = np.arange(len(signal_values), dtype=float)
+        # Fixed y-range ±0.2 g matching the SCG signal grid
+        y_min, y_max = -0.2, 0.2
+        t_max = len(signal_values) / TARGET_FS
+        x = np.arange(len(signal_values), dtype=float) / TARGET_FS
 
+        # Heatmap (z=0) — rectangle in seconds to match the time-based x-axis
         heatmap_data = np.expand_dims(attn_upsampled, axis=1)
         image_item = pg.ImageItem(heatmap_data)
-        image_item.setRect(QRectF(0, y_min, len(signal_values), max(y_max - y_min, 1e-6)))
+        image_item.setRect(QRectF(0, y_min, t_max, max(y_max - y_min, 1e-6)))
         image_item.setOpacity(0.45)
         cmap = pg.colormap.get('CET-L4')
         image_item.setLookupTable(cmap.getLookupTable())
         image_item.setZValue(0)
         plot_item.addItem(image_item)
 
+        # Grid (z=0.5) — above heatmap, below signal curve
+        if show_grid:
+            setup_scg_grid(plot_item)
+            for item in plot_item.items:
+                if isinstance(item, pg.GridItem):
+                    item.setZValue(0.5)
+
+        # Signal curve (z=1)
         curve = pg.PlotCurveItem(x, signal_values, pen=pg.mkPen('#d62728', width=2))
         curve.setZValue(1)
         plot_item.addItem(curve)
         plot_item.setTitle(f"{title_prefix} - {axis_name} Axis Attention")
-        plot_item.setLabel('left', f'{axis_name} Amplitude')
-        plot_item.setLabel('bottom', 'Samples')
-        plot_item.setXRange(0, len(signal_values), padding=0)
+        plot_item.setLabel('left', f'{axis_name} (g)')
+        plot_item.setXRange(0, len(signal_values) / TARGET_FS, padding=0)
         plot_item.setYRange(y_min, y_max, padding=0)
-        plot_item.showGrid(x=True, y=True, alpha=0.25)
+        plot_item.setLabel('bottom', 'Time (s)')
 
     def _build_attention_data(self, result):
         """Build full-signal aggregated attention and per-segment attention data."""
@@ -732,30 +886,30 @@ class HVDNetInferenceWindow(QMainWindow):
             p.clear()
 
         if self._attention_view_mode == 0:
-            # Whole Signal: show aggregated attention overlay on full filtered signals
+            # Whole Signal: aggregated attention overlay on full filtered signals
             filtered = result['filtered_signals']
             title = f"Inference — Whole Signal Attention | Prediction: {cnames[pred]}"
             self.plot_attention_overlay(filtered['AccX'], self._attn_full['X'],
-                                        self.attn_ax[0], 'X', title)
+                                        self.attn_ax[0], 'X', title, show_grid=False)
             self.plot_attention_overlay(filtered['AccY'], self._attn_full['Y'],
-                                        self.attn_ax[1], 'Y', title)
+                                        self.attn_ax[1], 'Y', title, show_grid=False)
             self.plot_attention_overlay(filtered['AccZ'], self._attn_full['Z'],
-                                        self.attn_ax[2], 'Z', title)
+                                        self.attn_ax[2], 'Z', title, show_grid=False)
             self.attn_seg_label.setText(f"Segment: -- / {ns}")
             self.attn_prev_btn.setEnabled(False)
             self.attn_next_btn.setEnabled(False)
         else:
-            # Segment Heatmap: show one segment at a time
+            # Segment Heatmap: show one segment at a time with visible grid
             idx = min(self._attention_segment_idx, len(self._attn_segments) - 1)
             seg_data = self._attn_segments[idx]
             seg = segments[idx]
             title = f"Inference — Segment {idx + 1}/{ns} | Prediction: {cnames[pred]}"
             self.plot_attention_overlay(seg_data['signal_x'], seg_data['attention_x'],
-                                        self.attn_ax[0], 'X', title)
+                                        self.attn_ax[0], 'X', title, show_grid=True)
             self.plot_attention_overlay(seg_data['signal_y'], seg_data['attention_y'],
-                                        self.attn_ax[1], 'Y', title)
+                                        self.attn_ax[1], 'Y', title, show_grid=True)
             self.plot_attention_overlay(seg_data['signal_z'], seg_data['attention_z'],
-                                        self.attn_ax[2], 'Z', title)
+                                        self.attn_ax[2], 'Z', title, show_grid=True)
             self.attn_seg_label.setText(f"Segment: {idx + 1} / {ns}")
             self.attn_prev_btn.setEnabled(idx > 0)
             self.attn_next_btn.setEnabled(idx < ns - 1)
